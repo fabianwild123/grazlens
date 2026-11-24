@@ -1,10 +1,10 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
 import 'package:tflite_flutter/tflite_flutter.dart';
-import 'dart:typed_data';
-import 'package:image/image.dart' as img;
-import 'package:flutter/services.dart';
 
 void main() {
   runApp(const MyApp());
@@ -16,6 +16,7 @@ class MyApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return const MaterialApp(
+      debugShowCheckedModeBanner: false,
       home: HomeScreen(),
     );
   }
@@ -44,14 +45,18 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _loadModel() async {
     try {
-      interpreter = await Interpreter.fromAsset('assets/yolov8m.tflite');
+      interpreter = await Interpreter.fromAsset('assets/grazlens.tflite');
       interpreter!.allocateTensors();
 
       final inTensor = interpreter!.getInputTensor(0);
       final outTensor = interpreter!.getOutputTensor(0);
 
       final rawLabels = await rootBundle.loadString('assets/labels.txt');
-      labels = rawLabels.split('\n');
+      labels = rawLabels
+          .split('\n')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
 
       if (!mounted) return;
       setState(() {
@@ -66,6 +71,43 @@ class _HomeScreenState extends State<HomeScreen> {
         ladeFehler = e.toString();
       });
     }
+  }
+
+  // Filtert überlappende Boxen (Non-Maximum Suppression)
+  List _applyNMS(List boxes, {double iouThreshold = 0.45}) {
+    if (boxes.isEmpty) return [];
+    final sorted = List.from(boxes)
+      ..sort((a, b) => (b['score'] as double).compareTo(a['score'] as double));
+
+    final List selected = [];
+
+    while (sorted.isNotEmpty) {
+      final best = sorted.removeAt(0);
+      selected.add(best);
+
+      sorted.removeWhere((box) => _calculateIoU(best, box) > iouThreshold);
+    }
+    return selected;
+  }
+
+  double _calculateIoU(Map a, Map b) {
+    final double x1 = math.max(a['xMin'] as double, b['xMin'] as double);
+    final double y1 = math.max(a['yMin'] as double, b['yMin'] as double);
+    final double x2 = math.min(
+      (a['xMin'] as double) + (a['w'] as double),
+      (b['xMin'] as double) + (b['w'] as double),
+    );
+    final double y2 = math.min(
+      (a['yMin'] as double) + (a['h'] as double),
+      (b['yMin'] as double) + (b['h'] as double),
+    );
+
+    final double interArea = math.max(0.0, x2 - x1) * math.max(0.0, y2 - y1);
+    final double areaA = (a['w'] as double) * (a['h'] as double);
+    final double areaB = (b['w'] as double) * (b['h'] as double);
+    final double unionArea = areaA + areaB - interArea;
+
+    return unionArea <= 0 ? 0.0 : interArea / unionArea;
   }
 
   Future<void> _bildAnalysieren(ImageSource quelle) async {
@@ -84,9 +126,9 @@ class _HomeScreenState extends State<HomeScreen> {
       });
 
       Uint8List imageBytes = await bild.readAsBytes();
-      final img.Image? decodedImage = img.decodeImage(imageBytes);
+      final img.Image? decodedRaw = img.decodeImage(imageBytes);
 
-      if (decodedImage == null) {
+      if (decodedRaw == null) {
         setState(() {
           isWorking = false;
           ladeFehler = "Bildformat konnte nicht gelesen werden.";
@@ -94,12 +136,15 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
 
+      final img.Image decodedImage = img.bakeOrientation(decodedRaw);
+
       final inTensor = interpreter!.getInputTensor(0);
-      final inShape = inTensor.shape; 
+      final inShape = inTensor.shape;
       final bool channelsFirst = inShape[1] == 3;
       final int imgHeight = channelsFirst ? inShape[2] : inShape[1];
       final int imgWidth = channelsFirst ? inShape[3] : inShape[2];
-      final bool isUint8 = inTensor.type.toString().toLowerCase().contains('uint8');
+      final bool isUint8 =
+          inTensor.type.toString().toLowerCase().contains('uint8');
 
       final img.Image resizedImage = img.copyResize(
         decodedImage,
@@ -109,7 +154,6 @@ class _HomeScreenState extends State<HomeScreen> {
 
       Object input;
       if (channelsFirst) {
-        // Format [1, 3, H, W]
         input = List.generate(
           1,
           (_) => List.generate(
@@ -120,7 +164,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 imgWidth,
                 (x) {
                   final pixel = resizedImage.getPixel(x, y);
-                  final num val = c == 0 ? pixel.r : (c == 1 ? pixel.g : pixel.b);
+                  final num val =
+                      c == 0 ? pixel.r : (c == 1 ? pixel.g : pixel.b);
                   return isUint8 ? val.toInt() : val / 255.0;
                 },
               ),
@@ -128,7 +173,6 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         );
       } else {
-        // Format [1, H, W, 3]
         input = List.generate(
           1,
           (_) => List.generate(
@@ -152,7 +196,7 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       final outTensor = interpreter!.getOutputTensor(0);
-      final outShape = outTensor.shape; // z.B. [1, 84, 8400] oder [1, 8400, 84]
+      final outShape = outTensor.shape;
       final int dim1 = outShape[1];
       final int dim2 = outShape[2];
 
@@ -166,7 +210,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
       interpreter!.run(input, output);
 
-      List ergebnisse = [];
+      List rawErgebnisse = [];
       double confThreshold = 0.4;
 
       final bool isTransposed = dim1 > dim2;
@@ -203,10 +247,10 @@ class _HomeScreenState extends State<HomeScreen> {
               : (output[0][3][c] as num).toDouble();
 
           String labelName = bestClassId < labels.length
-              ? labels[bestClassId].toString().trim()
+              ? labels[bestClassId].toString()
               : "Klasse $bestClassId";
 
-          ergebnisse.add({
+          rawErgebnisse.add({
             'label': labelName,
             'xMin': x - w / 2,
             'yMin': y - h / 2,
@@ -218,6 +262,8 @@ class _HomeScreenState extends State<HomeScreen> {
         }
       }
 
+      final ergebnisse = _applyNMS(rawErgebnisse, iouThreshold: 0.45);
+
       if (!mounted) return;
       setState(() {
         isWorking = false;
@@ -226,7 +272,13 @@ class _HomeScreenState extends State<HomeScreen> {
       Navigator.push(
         context,
         MaterialPageRoute(
-          builder: (context) => ErgebnisScreen(ergebnisse: ergebnisse),
+          builder: (context) => ErgebnisScreen(
+            imageBytes: imageBytes,
+            imageAspectRatio: decodedImage.width / decodedImage.height,
+            modelInputWidth: imgWidth,
+            modelInputHeight: imgHeight,
+            ergebnisse: ergebnisse,
+          ),
         ),
       );
     } catch (e) {
@@ -256,7 +308,6 @@ class _HomeScreenState extends State<HomeScreen> {
                 "GrazLens",
                 style: GoogleFonts.playfairDisplay(fontSize: 50),
               ),
-
               if (modellInfo.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.all(8),
@@ -266,13 +317,11 @@ class _HomeScreenState extends State<HomeScreen> {
                     textAlign: TextAlign.center,
                   ),
                 ),
-
               if (isWorking)
                 const Padding(
                   padding: EdgeInsets.all(16),
                   child: CircularProgressIndicator(),
                 ),
-
               if (ladeFehler != null)
                 Padding(
                   padding: const EdgeInsets.all(16),
@@ -282,9 +331,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     textAlign: TextAlign.center,
                   ),
                 ),
-
               const SizedBox(height: 20),
-
               ElevatedButton(
                 style: ElevatedButton.styleFrom(
                   backgroundColor: Colors.blueAccent,
@@ -296,9 +343,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     : null,
                 child: const Text("FOTO AUFNEHMEN"),
               ),
-
               const SizedBox(height: 20),
-
               ElevatedButton(
                 style: ElevatedButton.styleFrom(
                   backgroundColor: Colors.blueAccent,
@@ -310,9 +355,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     : null,
                 child: const Text("FOTO HOCHLADEN"),
               ),
-
               const SizedBox(height: 20),
-
               ElevatedButton(
                 style: ElevatedButton.styleFrom(
                   backgroundColor: Colors.blueAccent,
@@ -322,9 +365,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 onPressed: () {},
                 child: const Text("VERLAUF"),
               ),
-
               const SizedBox(height: 20),
-
               ElevatedButton(
                 style: ElevatedButton.styleFrom(
                   backgroundColor: Colors.blueAccent,
@@ -343,29 +384,169 @@ class _HomeScreenState extends State<HomeScreen> {
 }
 
 class ErgebnisScreen extends StatelessWidget {
+  final Uint8List imageBytes;
+  final double imageAspectRatio;
+  final int modelInputWidth;
+  final int modelInputHeight;
   final List ergebnisse;
 
-  const ErgebnisScreen({super.key, required this.ergebnisse});
+  const ErgebnisScreen({
+    super.key,
+    required this.imageBytes,
+    required this.imageAspectRatio,
+    required this.modelInputWidth,
+    required this.modelInputHeight,
+    required this.ergebnisse,
+  });
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text("Erkannte Objekte")),
-      body: ergebnisse.isEmpty
-          ? const Center(
-              child: Text("Keine Objekte erkannt (Sicherheit unter 40 %)."),
-            )
-          : ListView.builder(
-              itemCount: ergebnisse.length,
-              itemBuilder: (context, index) {
-                final item = ergebnisse[index];
-
-                return ListTile(
-                  title: Text(item['label'].toString()),
-                  subtitle: Text("Sicherheit: ${item['score']}"),
-                );
-              },
+      body: Column(
+        children: [
+          Expanded(
+            flex: 3,
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: AspectRatio(
+                  aspectRatio: imageAspectRatio,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Image.memory(
+                        imageBytes,
+                        fit: BoxFit.fill,
+                      ),
+                      CustomPaint(
+                        painter: BoundingBoxPainter(
+                          ergebnisse: ergebnisse,
+                          modelInputWidth: modelInputWidth,
+                          modelInputHeight: modelInputHeight,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ),
+          ),
+          Expanded(
+            flex: 2,
+            child: ergebnisse.isEmpty
+                ? const Center(
+                    child: Text("Keine Objekte erkannt (Sicherheit unter 40 %)."),
+                  )
+                : ListView.builder(
+                    itemCount: ergebnisse.length,
+                    itemBuilder: (context, index) {
+                      final item = ergebnisse[index];
+                      final double prozent = (item['score'] as double) * 100;
+
+                      return ListTile(
+                        leading: const Icon(Icons.location_city,
+                            color: Colors.blueAccent),
+                        title: Text(
+                          item['label'].toString(),
+                          style: const TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                        subtitle: Text(
+                          "Wahrscheinlichkeit: ${prozent.toStringAsFixed(1)} %",
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
     );
   }
+}
+
+class BoundingBoxPainter extends CustomPainter {
+  final List ergebnisse;
+  final int modelInputWidth;
+  final int modelInputHeight;
+
+  BoundingBoxPainter({
+    required this.ergebnisse,
+    required this.modelInputWidth,
+    required this.modelInputHeight,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Paint boxPaint = Paint()
+      ..color = Colors.greenAccent
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 3.0;
+
+    final Paint bgPaint = Paint()
+      ..color = Colors.greenAccent
+      ..style = PaintingStyle.fill;
+
+    for (final item in ergebnisse) {
+      double xMin = (item['xMin'] as num).toDouble();
+      double yMin = (item['yMin'] as num).toDouble();
+      double w = (item['w'] as num).toDouble();
+      double h = (item['h'] as num).toDouble();
+
+      final bool isNormalized = w <= 1.5 && h <= 1.5;
+
+      final double left = isNormalized
+          ? xMin * size.width
+          : (xMin / modelInputWidth) * size.width;
+      final double top = isNormalized
+          ? yMin * size.height
+          : (yMin / modelInputHeight) * size.height;
+      final double width = isNormalized
+          ? w * size.width
+          : (w / modelInputWidth) * size.width;
+      final double height = isNormalized
+          ? h * size.height
+          : (h / modelInputHeight) * size.height;
+
+      final Rect rect = Rect.fromLTWH(
+        left.clamp(0.0, size.width),
+        top.clamp(0.0, size.height),
+        width.clamp(0.0, size.width - left.clamp(0.0, size.width)),
+        height.clamp(0.0, size.height - top.clamp(0.0, size.height)),
+      );
+
+      canvas.drawRect(rect, boxPaint);
+
+      final double prozent = (item['score'] as double) * 100;
+      final String text = "${item['label']} ${prozent.toStringAsFixed(1)}%";
+
+      final TextPainter textPainter = TextPainter(
+        text: TextSpan(
+          text: text,
+          style: const TextStyle(
+            color: Colors.black,
+            fontSize: 13,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+
+      final double labelTop = rect.top - textPainter.height - 6 >= 0
+          ? rect.top - textPainter.height - 6
+          : rect.top;
+
+      final Rect labelBgRect = Rect.fromLTWH(
+        rect.left,
+        labelTop,
+        textPainter.width + 8,
+        textPainter.height + 6,
+      );
+
+      canvas.drawRect(labelBgRect, bgPaint);
+      textPainter.paint(canvas, Offset(rect.left + 4, labelTop + 3));
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant BoundingBoxPainter oldDelegate) => true;
 }
