@@ -1,10 +1,12 @@
 import 'dart:math' as math;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
 import 'package:tflite_flutter/tflite_flutter.dart';
+import 'dart:convert';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   runApp(const MyApp());
@@ -73,7 +75,6 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  // Filtert überlappende Boxen (Non-Maximum Suppression)
   List _applyNMS(List boxes, {double iouThreshold = 0.45}) {
     if (boxes.isEmpty) return [];
     final sorted = List.from(boxes)
@@ -549,4 +550,46 @@ class BoundingBoxPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant BoundingBoxPainter oldDelegate) => true;
+}
+
+class VerlaufEintrag {
+  final String name;
+  final DateTime zeitpunkt;
+  bool istFavorit;
+
+  VerlaufEintrag({
+    required this.name,
+    required this.zeitpunkt,
+    this.istFavorit = false,
+  });
+
+  Map<String, dynamic> toMap() => {
+    'name': name,
+    'zeitpunkt': zeitpunkt.toIso8601String(),
+    'istFavorit': istFavorit,
+  };
+
+  factory VerlaufEintrag.fromMap(Map<String, dynamic> map) => VerlaufEintrag(
+    name: map['name'],
+    zeitpunkt: DateTime.parse(map['zeitpunkt']),
+    istFavorit: map['istFavorit'],
+  );
+}
+
+class VerlaufSpeicher {
+  static const _key = 'verlauf';
+
+  static Future<List<VerlaufEintrag>> laden() async {
+    final prefs = await SharedPreferences.getInstance();
+    final jsonString = prefs.getString(_key);
+    if (jsonString == null) return [];
+    final List<dynamic> liste = jsonDecode(jsonString);
+    return liste.map((e) => VerlaufEintrag.fromMap(e)).toList();
+  }
+
+  static Future<void> speichern(List<VerlaufEintrag> eintraege) async {
+    final prefs = await SharedPreferences.getInstance();
+    final jsonString = jsonEncode(eintraege.map((e) => e.toMap()).toList());
+    await prefs.setString(_key, jsonString);
+  }
 }
