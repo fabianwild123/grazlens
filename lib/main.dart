@@ -265,6 +265,24 @@ class _HomeScreenState extends State<HomeScreen> {
 
       final ergebnisse = _applyNMS(rawErgebnisse, iouThreshold: 0.45);
 
+      
+final String erkannterName = ergebnisse.isEmpty
+    ? 'Keine Sehenswürdigkeit erkannt'
+    : ergebnisse
+        .map((item) => item['label'].toString())
+        .toSet()
+        .join(', ');
+
+      final bisherigerVerlauf = await VerlaufSpeicher.laden();
+      bisherigerVerlauf.insert(
+        0,
+        VerlaufEintrag(
+          name: erkannterName,
+          zeitpunkt: DateTime.now(),
+        ),
+      );
+      await VerlaufSpeicher.speichern(bisherigerVerlauf);
+
       if (!mounted) return;
       setState(() {
         isWorking = false;
@@ -363,7 +381,12 @@ class _HomeScreenState extends State<HomeScreen> {
                   foregroundColor: Colors.black,
                   minimumSize: const Size(220, 50),
                 ),
-                onPressed: () {},
+                onPressed: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (context) => const VerlaufScreen()),
+                  );
+                },
                 child: const Text("VERLAUF"),
               ),
               const SizedBox(height: 20),
@@ -591,5 +614,129 @@ class VerlaufSpeicher {
     final prefs = await SharedPreferences.getInstance();
     final jsonString = jsonEncode(eintraege.map((e) => e.toMap()).toList());
     await prefs.setString(_key, jsonString);
+  }
+}
+
+class VerlaufScreen extends StatefulWidget {
+  const VerlaufScreen({super.key});
+
+  @override
+  State<VerlaufScreen> createState() => _VerlaufScreenState();
+}
+
+class _VerlaufScreenState extends State<VerlaufScreen> {
+  List<VerlaufEintrag> _eintraege = [];
+  bool _laedt = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _verlaufLaden();
+  }
+
+  Future<void> _verlaufLaden() async {
+    final daten = await VerlaufSpeicher.laden();
+    if (!mounted) return;
+    setState(() {
+      _eintraege = daten;
+      _laedt = false;
+    });
+  }
+
+  Future<void> _favoritUmschalten(int index) async {
+    setState(() {
+      _eintraege[index].istFavorit = !_eintraege[index].istFavorit;
+    });
+    await VerlaufSpeicher.speichern(_eintraege);
+  }
+
+  Future<void> _eintragLoeschen(int index) async {
+    setState(() {
+      _eintraege.removeAt(index);
+    });
+    await VerlaufSpeicher.speichern(_eintraege);
+  }
+
+  String _formatiereZeitpunkt(DateTime dt) {
+    final stunde = dt.hour.toString().padLeft(2, '0');
+    final minute = dt.minute.toString().padLeft(2, '0');
+    final tag = dt.day.toString().padLeft(2, '0');
+    final monat = dt.month.toString().padLeft(2, '0');
+    return '$stunde:$minute  $tag.$monat.${dt.year}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text(
+          'Verlauf',
+          style: TextStyle(
+            fontSize: 28,
+            fontWeight: FontWeight.bold,
+            color: Colors.blue,
+          ),
+        ),
+        centerTitle: true,
+      ),
+      body: _laedt
+          ? const Center(child: CircularProgressIndicator())
+          : _eintraege.isEmpty
+              ? const Center(
+                  child: Text(
+                    'Noch keine Einträge im Verlauf.',
+                    style: TextStyle(fontSize: 16, color: Colors.grey),
+                  ),
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.all(16),
+                  itemCount: _eintraege.length,
+                  itemBuilder: (context, index) {
+                    final eintrag = _eintraege[index];
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 12),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        border: Border.all(color: Colors.blue, width: 1.5),
+                        borderRadius: BorderRadius.circular(30),
+                      ),
+                      child: Row(
+                        children: [
+                          IconButton(
+                            icon: Icon(
+                              eintrag.istFavorit
+                                  ? Icons.favorite
+                                  : Icons.favorite_border,
+                              color: Colors.red,
+                            ),
+                            onPressed: () => _favoritUmschalten(index),
+                          ),
+                          Expanded(
+                            child: Text(
+                              '${eintrag.name}  ${_formatiereZeitpunkt(eintrag.zeitpunkt)}',
+                              style: const TextStyle(
+                                fontSize: 14,
+                                color: Colors.blue,
+                                fontWeight: FontWeight.w500,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(
+                              Icons.cancel,
+                              color: Colors.red,
+                            ),
+                            onPressed: () => _eintragLoeschen(index),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+    );
   }
 }
